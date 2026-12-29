@@ -7,6 +7,7 @@ import { doc, getDoc } from 'firebase/firestore';
 const API_URL = "https://apiv3.ideris.com.br";
 
 let jwtToken = null;
+let loginPromise = null;
 
 const api = axios.create({
     baseURL: API_URL,
@@ -16,54 +17,88 @@ const api = axios.create({
     }
 });
 
-export const loginIderis = async () => {
-    try {
-        let privateKey = import.meta.env.VITE_IDERIS_PRIVATE_KEY || "";
-
-        try {
-            const docSnap = await getDoc(doc(db, "sys_settings", "ideris"));
-            if (docSnap.exists() && docSnap.data().apiKey) {
-                privateKey = docSnap.data().apiKey;
-            }
-        } catch (e) {
-            console.error("Não foi possível buscar a chave via banco de dados. Usando chave padrão.", e);
-        }
-
-        const response = await axios.post(`${API_URL}/Login`, `"${privateKey}"`, {
-            headers: {
-                'Content-Type': 'application/json',
-                'accept': '*/*',
-            }
-        });
-
-        let token = null;
-        const raw = response.data;
-
-        // Legacy token parsing logic
-        if (typeof raw === 'string') {
-            token = raw;
-        } else if (raw && (raw.token || raw.jwt)) {
-            token = raw.token || raw.jwt;
-        }
-
-        // Fallback cleanup similar to legacy
-        if (!token && typeof raw === 'string') {
-            const cleaned = raw.trim().replace(/^"|"$/g, "");
-            if (/^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+$/.test(cleaned)) {
-                token = cleaned;
+api.interceptors.response.use(
+    (response) => response,
+    async (error) => {
+        const originalRequest = error.config;
+        if (error.response?.status === 401 && originalRequest && !originalRequest._retry) {
+            originalRequest._retry = true;
+            jwtToken = null;
+            delete api.defaults.headers.common['Authorization'];
+            try {
+                const newToken = await loginIderis();
+                originalRequest.headers = originalRequest.headers || {};
+                originalRequest.headers['Authorization'] = `Bearer ${newToken}`;
+                return api(originalRequest);
+            } catch (refreshError) {
+                return Promise.reject(refreshError);
             }
         }
-
-        if (token) {
-            jwtToken = token;
-            api.defaults.headers.common['Authorization'] = `Bearer ${token}`;
-            return token;
-        }
-        throw new Error("Token não encontrado na resposta");
-    } catch (error) {
-        console.error("Erro no login Ideris:", error);
-        throw error;
+        return Promise.reject(error);
     }
+);
+
+export const resetIderisToken = () => {
+    jwtToken = null;
+    delete api.defaults.headers.common['Authorization'];
+};
+
+export const loginIderis = async () => {
+    if (loginPromise) return loginPromise;
+
+    loginPromise = (async () => {
+        try {
+            let privateKey = import.meta.env.VITE_IDERIS_PRIVATE_KEY || "";
+
+            try {
+                const docSnap = await getDoc(doc(db, "sys_settings", "ideris"));
+                if (docSnap.exists() && docSnap.data().apiKey) {
+                    privateKey = docSnap.data().apiKey;
+                }
+            } catch (e) {
+                console.error("Não foi possível buscar a chave via banco de dados. Usando chave padrão.", e);
+            }
+
+            const response = await axios.post(`${API_URL}/Login`, `"${privateKey}"`, {
+                headers: {
+                    'Content-Type': 'application/json',
+                    'accept': '*/*',
+                }
+            });
+
+            let token = null;
+            const raw = response.data;
+
+            // Legacy token parsing logic
+            if (typeof raw === 'string') {
+                token = raw;
+            } else if (raw && (raw.token || raw.jwt)) {
+                token = raw.token || raw.jwt;
+            }
+
+            // Fallback cleanup similar to legacy
+            if (!token && typeof raw === 'string') {
+                const cleaned = raw.trim().replace(/^"|"$/g, "");
+                if (/^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+$/.test(cleaned)) {
+                    token = cleaned;
+                }
+            }
+
+            if (token) {
+                jwtToken = token;
+                api.defaults.headers.common['Authorization'] = `Bearer ${token}`;
+                return token;
+            }
+            throw new Error("Token não encontrado na resposta");
+        } catch (error) {
+            console.error("Erro no login Ideris:", error);
+            throw error;
+        } finally {
+            loginPromise = null;
+        }
+    })();
+
+    return loginPromise;
 };
 
 // Legacy: buscarDetalhesPedido uses GET /order/{codigo}
@@ -220,16 +255,65 @@ export const getOpenOrdersSummary = async () => {
 export const getMarketplaces = async () => {
     if (!jwtToken) await loginIderis();
     const response = await api.get('/settings/marketplace');
-    return response.data.obj || [];
+    const items = response.data?.obj || response.data?.result || (Array.isArray(response.data) ? response.data : []);
+
+    const uniqueMap = new Map();
+    for (const item of items) {
+        if (!item || item.id === undefined || item.id === null) continue;
+        if (item.ativo === false) continue;
+        const descricao = String(item.descricao || item.description || item.name || `Conta ${item.id}`).trim();
+        if (!uniqueMap.has(item.id)) {
+            uniqueMap.set(item.id, {
+                ...item,
+                id: item.id,
+                descricao
+            });
+        }
+    }
+
+    return Array.from(uniqueMap.values())
+        .sort((a, b) => a.descricao.localeCompare(b.descricao));
 };
 
 export const getIderisStatuses = async () => {
     if (!jwtToken) await loginIderis();
-    const response = await api.get('/status/search');
-    const items = response.data.obj || response.data.result || response.data || [];
-    return items
-        .map(s => ({ id: s.id, name: s.description || s.name }))
-        .filter(s => !s.name.toLowerCase().includes('b2w'))
+
+    const allItems = [];
+    const seenIds = new Set();
+    let offset = 0;
+    const limit = 50;
+    let hasMore = true;
+
+    while (hasMore) {
+        const response = await api.get('/status/search', {
+            params: { limit, offset }
+        });
+        const items = response.data?.obj || response.data?.result || (Array.isArray(response.data) ? response.data : []);
+
+        if (!Array.isArray(items) || items.length === 0) {
+            hasMore = false;
+            break;
+        }
+
+        let addedInPage = 0;
+        for (const item of items) {
+            if (!seenIds.has(item.id)) {
+                seenIds.add(item.id);
+                allItems.push(item);
+                addedInPage++;
+            }
+        }
+
+        if (items.length < limit || addedInPage === 0 || offset >= 500) {
+            hasMore = false;
+        } else {
+            offset += items.length;
+        }
+    }
+
+    return allItems
+        .map(s => ({ id: s.id, name: String(s.description || s.name || '').trim() }))
+        .filter(s => s.name && !s.name.toLowerCase().includes('b2w'))
         .sort((a, b) => a.name.localeCompare(b.name));
 };
 

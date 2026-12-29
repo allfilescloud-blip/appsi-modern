@@ -1,13 +1,24 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { getMarketplaces, getIderisStatuses, searchOrdersByFilters, fetchOrderDetailsBatch } from '../../services/ideris';
+import { getMarketplaces, getIderisStatuses, searchOrdersByFilters, fetchOrderDetailsBatch, resetIderisToken } from '../../services/ideris';
 import { toast } from 'react-toastify';
-import { Search, Filter, BarChart2, Package, Calendar, ChevronDown, Printer, Eraser, X } from 'lucide-react';
+import { Search, Filter, BarChart2, Package, Calendar, ChevronDown, Printer, Eraser, X, RefreshCcw } from 'lucide-react';
 import { format, subDays } from 'date-fns';
 
-const DropdownCheckboxes = ({ title, options, selectedIds, onChange, optionKey = 'id', optionLabel = 'name' }) => {
+const DropdownCheckboxes = ({
+    title,
+    options,
+    selectedIds,
+    onChange,
+    optionKey = 'id',
+    optionLabel = 'name',
+    loading = false,
+    onOpen,
+    emptyMessage = 'Nenhum item encontrado.'
+}) => {
     const [isOpen, setIsOpen] = useState(false);
-    const dropdownRef = React.useRef(null);
+    const [searchTerm, setSearchTerm] = useState('');
+    const dropdownRef = useRef(null);
 
     useEffect(() => {
         const handleClickOutside = (event) => {
@@ -19,13 +30,32 @@ const DropdownCheckboxes = ({ title, options, selectedIds, onChange, optionKey =
         return () => document.removeEventListener("mousedown", handleClickOutside);
     }, []);
 
-    const toggleSelection = (id) => {
-        if (selectedIds.includes(String(id))) {
-            onChange(selectedIds.filter(v => v !== String(id)));
-        } else {
-            onChange([...selectedIds, String(id)]);
+    const handleToggleOpen = () => {
+        const nextOpen = !isOpen;
+        setIsOpen(nextOpen);
+        if (nextOpen) {
+            setSearchTerm('');
+            if (onOpen) onOpen();
         }
     };
+
+    const toggleSelection = (id) => {
+        const idStr = String(id);
+        if (selectedIds.includes(idStr)) {
+            onChange(selectedIds.filter(v => v !== idStr));
+        } else {
+            onChange([...selectedIds, idStr]);
+        }
+    };
+
+    const filteredOptions = useMemo(() => {
+        if (!searchTerm.trim()) return options;
+        const term = searchTerm.toLowerCase().trim();
+        return options.filter(opt =>
+            String(opt[optionLabel] || '').toLowerCase().includes(term) ||
+            String(opt[optionKey] || '').includes(term)
+        );
+    }, [options, searchTerm, optionLabel, optionKey]);
 
     const displayTitle = selectedIds.length === 0 
         ? 'Todos' 
@@ -37,32 +67,64 @@ const DropdownCheckboxes = ({ title, options, selectedIds, onChange, optionKey =
         <div className="relative" ref={dropdownRef}>
             <div 
                 className="w-full p-2.5 border border-gray-300 rounded-lg bg-white flex justify-between items-center cursor-pointer hover:border-blue-500 transition-colors"
-                onClick={() => setIsOpen(!isOpen)}
+                onClick={handleToggleOpen}
             >
                 <span className="text-sm truncate text-gray-700 font-medium">{displayTitle}</span>
-                <ChevronDown className={`w-4 h-4 text-gray-500 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+                <div className="flex items-center gap-1.5 shrink-0">
+                    {loading && (
+                        <div className="animate-spin w-3.5 h-3.5 border-2 border-blue-500 border-t-transparent rounded-full" />
+                    )}
+                    <ChevronDown className={`w-4 h-4 text-gray-500 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+                </div>
             </div>
             
             {isOpen && (
-                <div className="absolute z-10 w-full mt-1 bg-white border border-gray-200 rounded-lg shadow-xl max-h-64 overflow-y-auto py-1">
-                    {options.length === 0 ? (
-                        <div className="p-3 text-sm text-gray-500 text-center">Carregando...</div>
-                    ) : (
-                        options.map(opt => {
-                            const isChecked = selectedIds.includes(String(opt[optionKey]));
-                            return (
-                                <label key={opt[optionKey]} className="flex items-center gap-3 px-4 py-2.5 hover:bg-blue-50 cursor-pointer text-sm transition-colors border-b border-gray-50 last:border-0">
-                                    <input 
-                                        type="checkbox"
-                                        checked={isChecked}
-                                        onChange={() => toggleSelection(opt[optionKey])}
-                                        className="rounded border-gray-300 text-blue-600 focus:ring-blue-500 w-4 h-4"
-                                    />
-                                    <span className="truncate text-gray-700">{opt[optionLabel]}</span>
-                                </label>
-                            );
-                        })
+                <div className="absolute z-20 w-full mt-1 bg-white border border-gray-200 rounded-lg shadow-xl overflow-hidden">
+                    {options.length > 5 && (
+                        <div className="p-2 border-b border-gray-100 bg-gray-50">
+                            <div className="relative">
+                                <Search className="absolute left-2.5 top-1/2 transform -translate-y-1/2 text-gray-400 w-3.5 h-3.5" />
+                                <input
+                                    type="text"
+                                    value={searchTerm}
+                                    onChange={(e) => setSearchTerm(e.target.value)}
+                                    placeholder={`Filtrar ${title ? title.toLowerCase() : ''}...`}
+                                    className="w-full pl-8 pr-7 py-1.5 text-xs border border-gray-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none bg-white"
+                                />
+                                {searchTerm && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setSearchTerm('')}
+                                        className="absolute right-2 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                                    >
+                                        <X className="w-3.5 h-3.5" />
+                                    </button>
+                                )}
+                            </div>
+                        </div>
                     )}
+                    <div className="max-h-64 overflow-y-auto py-1">
+                        {loading && options.length === 0 ? (
+                            <div className="p-3 text-sm text-gray-500 text-center">Carregando do Ideris...</div>
+                        ) : filteredOptions.length === 0 ? (
+                            <div className="p-3 text-sm text-gray-500 text-center">{emptyMessage}</div>
+                        ) : (
+                            filteredOptions.map(opt => {
+                                const isChecked = selectedIds.includes(String(opt[optionKey]));
+                                return (
+                                    <label key={opt[optionKey]} className="flex items-center gap-3 px-4 py-2.5 hover:bg-blue-50 cursor-pointer text-sm transition-colors border-b border-gray-50 last:border-0">
+                                        <input 
+                                            type="checkbox"
+                                            checked={isChecked}
+                                            onChange={() => toggleSelection(opt[optionKey])}
+                                            className="rounded border-gray-300 text-blue-600 focus:ring-blue-500 w-4 h-4"
+                                        />
+                                        <span className="truncate text-gray-700">{opt[optionLabel]}</span>
+                                    </label>
+                                );
+                            })
+                        )}
+                    </div>
                 </div>
             )}
         </div>
@@ -80,6 +142,11 @@ export default function SkuReport() {
     // Dados auxiliares
     const [marketplaces, setMarketplaces] = useState([]);
     const [statuses, setStatuses] = useState([]);
+    const [loadingMarketplaces, setLoadingMarketplaces] = useState(false);
+    const [loadingStatuses, setLoadingStatuses] = useState(false);
+    const lastMarketplacesFetchRef = useRef(0);
+    const lastStatusesFetchRef = useRef(0);
+    const previousApiKeyRef = useRef(iderisSettings?.apiKey);
     
     // Estado da busca
     const [loading, setLoading] = useState(false);
@@ -94,21 +161,72 @@ export default function SkuReport() {
     // Pesquisa direcionada
     const [skuSearch, setSkuSearch] = useState('');
 
-    useEffect(() => {
-        const fetchInitialData = async () => {
-            try {
-                const [mkts, stats] = await Promise.all([
-                    getMarketplaces(),
-                    getIderisStatuses()
-                ]);
-                setMarketplaces(mkts);
-                setStatuses(stats);
-            } catch (error) {
-                console.error("Erro ao carregar dados iniciais", error);
+    const fetchStatusesFromIderis = useCallback(async ({ force = false, silent = true } = {}) => {
+        const now = Date.now();
+        if (!force && now - lastStatusesFetchRef.current < 5000) return true;
+
+        setLoadingStatuses(true);
+        try {
+            const stats = await getIderisStatuses();
+            setStatuses(stats);
+            lastStatusesFetchRef.current = Date.now();
+
+            const validStatusIds = new Set(stats.map(s => String(s.id)));
+            setStatusIds(prev => prev.filter(id => validStatusIds.has(String(id))));
+            return true;
+        } catch (error) {
+            console.error("Erro ao carregar status do Ideris:", error);
+            if (!silent) {
+                toast.error("Erro ao atualizar a lista de status do Ideris.");
             }
-        };
-        fetchInitialData();
+            return false;
+        } finally {
+            setLoadingStatuses(false);
+        }
     }, []);
+
+    const fetchMarketplacesFromIderis = useCallback(async ({ force = false, silent = true } = {}) => {
+        const now = Date.now();
+        if (!force && now - lastMarketplacesFetchRef.current < 5000) return true;
+
+        setLoadingMarketplaces(true);
+        try {
+            const mkts = await getMarketplaces();
+            setMarketplaces(mkts);
+            lastMarketplacesFetchRef.current = Date.now();
+
+            const validAccountIds = new Set(mkts.map(m => String(m.id)));
+            setAccountIds(prev => prev.filter(id => validAccountIds.has(String(id))));
+            return true;
+        } catch (error) {
+            console.error("Erro ao carregar marketplaces do Ideris:", error);
+            if (!silent) {
+                toast.error("Erro ao atualizar a lista de marketplaces do Ideris.");
+            }
+            return false;
+        } finally {
+            setLoadingMarketplaces(false);
+        }
+    }, []);
+
+    const handleRefreshFilters = useCallback(async ({ showSuccessToast = false } = {}) => {
+        const [mktsOk, statsOk] = await Promise.all([
+            fetchMarketplacesFromIderis({ force: true, silent: !showSuccessToast }),
+            fetchStatusesFromIderis({ force: true, silent: !showSuccessToast })
+        ]);
+
+        if (showSuccessToast && mktsOk && statsOk) {
+            toast.success("Listas de status e marketplaces atualizadas conforme o Ideris!");
+        }
+    }, [fetchMarketplacesFromIderis, fetchStatusesFromIderis]);
+
+    useEffect(() => {
+        if (previousApiKeyRef.current !== iderisSettings?.apiKey) {
+            previousApiKeyRef.current = iderisSettings?.apiKey;
+            resetIderisToken();
+        }
+        handleRefreshFilters({ showSuccessToast: false });
+    }, [iderisSettings?.apiKey, handleRefreshFilters]);
 
     const handleVerify = async (e) => {
         e.preventDefault();
@@ -256,9 +374,21 @@ export default function SkuReport() {
             {/* Filters */}
             <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-200 print:hidden">
                 <form onSubmit={handleVerify} className="space-y-4">
-                    <div className="flex items-center gap-2 mb-4">
-                        <Filter className="w-5 h-5 text-gray-500" />
-                        <h2 className="text-lg font-semibold text-gray-700">Filtros de Busca</h2>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                        <div className="flex items-center gap-2">
+                            <Filter className="w-5 h-5 text-gray-500" />
+                            <h2 className="text-lg font-semibold text-gray-700">Filtros de Busca</h2>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => handleRefreshFilters({ showSuccessToast: true })}
+                            disabled={loadingStatuses || loadingMarketplaces}
+                            className="text-xs font-semibold text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 rounded-lg border border-blue-200 transition-colors flex items-center gap-1.5 disabled:opacity-60"
+                            title="Sincronizar status e marketplaces com o Ideris"
+                        >
+                            <RefreshCcw className={`w-3.5 h-3.5 ${(loadingStatuses || loadingMarketplaces) ? 'animate-spin' : ''}`} />
+                            <span>Atualizar do Ideris</span>
+                        </button>
                     </div>
                     
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -283,21 +413,29 @@ export default function SkuReport() {
                         <div className="space-y-1">
                             <label className="text-sm font-medium text-gray-600">Status</label>
                             <DropdownCheckboxes 
+                                title="Status"
                                 options={statuses} 
                                 selectedIds={statusIds} 
                                 onChange={setStatusIds} 
                                 optionKey="id" 
-                                optionLabel="name" 
+                                optionLabel="name"
+                                loading={loadingStatuses}
+                                onOpen={() => fetchStatusesFromIderis({ force: false, silent: false })}
+                                emptyMessage="Nenhum status encontrado no Ideris."
                             />
                         </div>
                         <div className="space-y-1">
                             <label className="text-sm font-medium text-gray-600">Marketplaces</label>
                             <DropdownCheckboxes 
+                                title="Marketplaces"
                                 options={marketplaces} 
                                 selectedIds={accountIds} 
                                 onChange={setAccountIds} 
                                 optionKey="id" 
-                                optionLabel="descricao" 
+                                optionLabel="descricao"
+                                loading={loadingMarketplaces}
+                                onOpen={() => fetchMarketplacesFromIderis({ force: false, silent: false })}
+                                emptyMessage="Nenhum marketplace ativo encontrado no Ideris."
                             />
                         </div>
                     </div>

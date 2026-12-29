@@ -1,9 +1,9 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
-import { searchMultipleSkus, updateStock, searchOrdersByFilters, fetchOrderDetailsBatch } from '../../services/ideris';
+import { searchMultipleSkus, updateStock, searchOrdersByFilters, fetchOrderDetailsBatch, getIderisStatuses } from '../../services/ideris';
 import { toast } from 'react-toastify';
-import { Search, Save, Trash2, CheckCircle, X, Package, RefreshCcw, Download } from 'lucide-react';
+import { Search, Save, Trash2, CheckCircle, X, Package, RefreshCcw, Download, Filter, CheckSquare, Square } from 'lucide-react';
 import ConfirmationModal from '../Shared/ConfirmationModal';
 import { db } from '../../services/firebase';
 import { doc, getDoc } from 'firebase/firestore';
@@ -33,6 +33,15 @@ export default function Inventory() {
     const [salesProgress, setSalesProgress] = useState(0);
     const [salesStatusText, setSalesStatusText] = useState('');
 
+    // Status selection modal state
+    const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
+    const [availableStatuses, setAvailableStatuses] = useState([]);
+    const [loadingStatuses, setLoadingStatuses] = useState(false);
+    const [statusLoadError, setStatusLoadError] = useState('');
+    const [selectedStatusIds, setSelectedStatusIds] = useState([]);
+    const [statusSearchTerm, setStatusSearchTerm] = useState('');
+    const [loadedStatusNames, setLoadedStatusNames] = useState([]);
+
     useEffect(() => {
         const fetchSettings = async () => {
             try {
@@ -48,44 +57,134 @@ export default function Inventory() {
         fetchSettings();
     }, []);
 
-    const handleLoadSales = async () => {
+    useEffect(() => {
+        if (!isStatusModalOpen) return;
+        const handleKeyDown = (e) => {
+            if (e.key === 'Escape') {
+                setIsStatusModalOpen(false);
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [isStatusModalOpen]);
+
+    const fetchAvailableStatuses = async () => {
+        setLoadingStatuses(true);
+        setStatusLoadError('');
+        try {
+            const statuses = await getIderisStatuses();
+            setAvailableStatuses(statuses);
+            const validIds = new Set(statuses.map(s => String(s.id)));
+            setSelectedStatusIds(prev => prev.filter(id => validIds.has(String(id))));
+        } catch (error) {
+            console.error("Erro ao carregar status do Ideris:", error);
+            setStatusLoadError("Não foi possível carregar os status do Ideris.");
+            toast.error("Erro ao carregar os status do Ideris.");
+        } finally {
+            setLoadingStatuses(false);
+        }
+    };
+
+    const handleOpenStatusModal = async () => {
         if (products.length === 0) {
             toast.info("Não há itens na lista para carregar vendas.");
             return;
         }
 
+        setStatusSearchTerm('');
+        setIsStatusModalOpen(true);
+        await fetchAvailableStatuses();
+    };
+
+    const handleToggleStatus = (statusId) => {
+        const idStr = String(statusId);
+        setSelectedStatusIds(prev =>
+            prev.includes(idStr)
+                ? prev.filter(id => id !== idStr)
+                : [...prev, idStr]
+        );
+    };
+
+    const filteredStatuses = availableStatuses.filter(status => {
+        if (!statusSearchTerm.trim()) return true;
+        const term = statusSearchTerm.toLowerCase().trim();
+        return (
+            status.name.toLowerCase().includes(term) ||
+            String(status.id).includes(term)
+        );
+    });
+
+    const handleSelectAllFilteredStatuses = () => {
+        const filteredIds = filteredStatuses.map(s => String(s.id));
+        setSelectedStatusIds(prev => Array.from(new Set([...prev, ...filteredIds])));
+    };
+
+    const handleClearSelectedStatuses = () => {
+        setSelectedStatusIds([]);
+    };
+
+    const handleLoadSales = async (statusIdsToLoad) => {
+        if (products.length === 0) {
+            toast.info("Não há itens na lista para carregar vendas.");
+            return;
+        }
+
+        if (!statusIdsToLoad || statusIdsToLoad.length === 0) {
+            toast.warning("Selecione ao menos um status para carregar as vendas.");
+            return;
+        }
+
+        const selectedNames = statusIdsToLoad
+            .map(id => availableStatuses.find(s => String(s.id) === String(id))?.name || `Status ${id}`);
+
+        setIsStatusModalOpen(false);
         setLoadingSales(true);
         setSalesProgress(0);
-        setSalesStatusText('Buscando pedidos em aberto...');
+        setSalesStatusText('Buscando pedidos dos status selecionados...');
         try {
-            let allOrderIds = [];
-            let offset = 0;
+            const allOrderIdsSet = new Set();
             const limit = 50;
-            let hasMore = true;
 
-            while (hasMore) {
-                const { items } = await searchOrdersByFilters({
-                    statusId: '1007',
-                    limit,
-                    offset
-                });
-                
-                if (items && items.length > 0) {
-                    allOrderIds.push(...items.map(o => o.id || o.orderId));
-                    offset += items.length;
-                    
-                    if (items.length < limit) {
+            for (let i = 0; i < statusIdsToLoad.length; i++) {
+                const statusId = statusIdsToLoad[i];
+                const statusName = selectedNames[i];
+                setSalesStatusText(`Buscando pedidos: ${statusName} (${i + 1}/${statusIdsToLoad.length})...`);
+
+                let offset = 0;
+                let hasMore = true;
+
+                while (hasMore) {
+                    const { items } = await searchOrdersByFilters({
+                        statusId,
+                        limit,
+                        offset
+                    });
+
+                    if (items && items.length > 0) {
+                        items.forEach(o => {
+                            const orderId = o.id || o.orderId;
+                            if (orderId) allOrderIdsSet.add(orderId);
+                        });
+                        offset += items.length;
+
+                        if (items.length < limit) {
+                            hasMore = false;
+                        }
+                    } else {
                         hasMore = false;
                     }
-                } else {
-                    hasMore = false;
+                    setSalesProgress(prev => Math.min(prev + 2, 15));
                 }
-                setSalesProgress(prev => Math.min(prev + 5, 15));
+
+                setSalesProgress(Math.min(15, Math.round(((i + 1) / statusIdsToLoad.length) * 15)));
             }
 
+            const allOrderIds = Array.from(allOrderIdsSet);
+
             if (allOrderIds.length === 0) {
-                toast.info("Não há pedidos em aberto no momento.");
+                toast.info("Nenhum pedido encontrado para os status selecionados.");
                 setSalesData({});
+                setLoadedStatusNames(selectedNames);
                 setLoadingSales(false);
                 setSalesStatusText('');
                 setSalesProgress(0);
@@ -96,14 +195,14 @@ export default function Inventory() {
             const details = await fetchOrderDetailsBatch(allOrderIds, (progress) => {
                 setSalesProgress(15 + Math.floor(progress * 0.85));
             });
-            
+
             setSalesStatusText('Processando dados...');
-            
+
             const newSalesData = {};
             details.forEach(order => {
                 const items = order.items || order.products || [];
                 items.forEach(item => {
-                    const sku = String(item.sku || item.codeProduct).trim();
+                    const sku = String(item.sku || item.codeProduct || '').trim();
                     const qty = Number(item.quantity) || 1;
                     if (sku) {
                         newSalesData[sku] = (newSalesData[sku] || 0) + qty;
@@ -112,8 +211,9 @@ export default function Inventory() {
             });
 
             setSalesData(newSalesData);
+            setLoadedStatusNames(selectedNames);
             setSalesProgress(100);
-            toast.success("Vendas carregadas com sucesso!");
+            toast.success(`Vendas carregadas com sucesso! (${allOrderIds.length} pedido(s))`);
         } catch (error) {
             console.error("Erro ao carregar vendas:", error);
             toast.error("Ocorreu um erro ao buscar as vendas.");
@@ -222,6 +322,7 @@ export default function Inventory() {
                 setLastSearch('');
                 setStockUpdates({});
                 setSalesData({});
+                setLoadedStatusNames([]);
 
                 // Clear from localStorage
                 localStorage.removeItem('inventoryLastSearch');
@@ -341,6 +442,7 @@ export default function Inventory() {
 
             setProducts(refreshedData);
             setSalesData({});
+            setLoadedStatusNames([]);
             localStorage.setItem('inventoryProducts', JSON.stringify(refreshedData));
             toast.success("Estoque atualizado com sucesso.");
         } catch (error) {
@@ -403,10 +505,11 @@ export default function Inventory() {
                         {enableSalesColumn && (
                             <button
                                 type="button"
-                                onClick={handleLoadSales}
+                                onClick={handleOpenStatusModal}
                                 disabled={loadingSales || refreshing || products.length === 0}
                                 className="bg-orange-500 hover:bg-orange-600 text-white p-2.5 rounded-lg font-medium shadow-sm hover:shadow transition-all flex items-center justify-center disabled:opacity-70 disabled:shadow-none"
-                                title="Carregar vendas em Aberto"
+                                title="Carregar vendas"
+                                aria-label="Carregar vendas"
                             >
                                 {loadingSales ? <div className="animate-spin w-5 h-5 border-2 border-white border-t-transparent rounded-full" /> : <Download className="w-5 h-5" />}
                             </button>
@@ -471,6 +574,19 @@ export default function Inventory() {
                                 </div>
                             )}
                         </div>
+                        {enableSalesColumn && loadedStatusNames.length > 0 && (
+                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-bold text-orange-500 uppercase tracking-wider mr-1">Status de Vendas:</span>
+                                {loadedStatusNames.map((statusName, idx) => (
+                                    <span
+                                        key={`${statusName}-${idx}`}
+                                        className="bg-orange-50 text-orange-700 px-2 py-0.5 rounded-md text-xs font-medium border border-orange-200"
+                                    >
+                                        {statusName}
+                                    </span>
+                                ))}
+                            </div>
+                        )}
                     </div>
                 )}
             </div>
@@ -493,7 +609,7 @@ export default function Inventory() {
                         <tbody className="divide-y divide-gray-200">
                             {products.length === 0 ? (
                                 <tr>
-                                    <td colSpan="5" className="p-8 text-center text-gray-500">
+                                    <td colSpan={enableSalesColumn ? 6 : 5} className="p-8 text-center text-gray-500">
                                         Nenhum produto listado.
                                     </td>
                                 </tr>
@@ -617,6 +733,166 @@ export default function Inventory() {
                 message={confirmModal.message}
                 variant={confirmModal.variant}
             />
+
+            {/* Modal de Seleção de Status do Ideris */}
+            {isStatusModalOpen && (
+                <div
+                    className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-in fade-in duration-200"
+                    onClick={() => setIsStatusModalOpen(false)}
+                >
+                    <div
+                        className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden transform transition-all animate-in zoom-in-95 duration-200 flex flex-col max-h-[85vh]"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        {/* Header */}
+                        <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between bg-gray-50/70">
+                            <div className="flex items-center gap-3">
+                                <div className="p-2.5 bg-orange-100 text-orange-600 rounded-xl">
+                                    <Filter className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <h3 className="font-bold text-gray-900 text-lg leading-tight">Carregar vendas</h3>
+                                    <p className="text-xs text-gray-500">Selecione os status do Ideris desejados</p>
+                                </div>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setIsStatusModalOpen(false)}
+                                className="text-gray-400 hover:text-gray-600 p-1.5 rounded-lg hover:bg-gray-100 transition-colors"
+                                title="Fechar"
+                            >
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        {/* Search & Bulk Actions */}
+                        {!loadingStatuses && !statusLoadError && availableStatuses.length > 0 && (
+                            <div className="px-6 pt-4 pb-3 border-b border-gray-100 space-y-3">
+                                <div className="relative">
+                                    <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 w-4 h-4" />
+                                    <input
+                                        type="text"
+                                        value={statusSearchTerm}
+                                        onChange={(e) => setStatusSearchTerm(e.target.value)}
+                                        placeholder="Filtrar status..."
+                                        className="w-full pl-9 pr-9 py-2 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-orange-500 outline-none transition-all"
+                                    />
+                                    {statusSearchTerm && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setStatusSearchTerm('')}
+                                            className="absolute right-2.5 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600 p-0.5"
+                                        >
+                                            <X className="w-4 h-4" />
+                                        </button>
+                                    )}
+                                </div>
+
+                                <div className="flex items-center justify-between text-xs">
+                                    <span className="font-semibold text-gray-600">
+                                        {selectedStatusIds.length} selecionado(s) de {availableStatuses.length}
+                                    </span>
+                                    <div className="flex items-center gap-3">
+                                        <button
+                                            type="button"
+                                            onClick={handleSelectAllFilteredStatuses}
+                                            className="text-orange-600 hover:text-orange-700 font-semibold flex items-center gap-1 transition-colors"
+                                        >
+                                            <CheckSquare className="w-3.5 h-3.5" />
+                                            Selecionar todos
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={handleClearSelectedStatuses}
+                                            disabled={selectedStatusIds.length === 0}
+                                            className="text-gray-500 hover:text-gray-700 font-semibold flex items-center gap-1 disabled:opacity-40 transition-colors"
+                                        >
+                                            <Square className="w-3.5 h-3.5" />
+                                            Limpar
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Body */}
+                        <div className="p-4 overflow-y-auto flex-1">
+                            {loadingStatuses ? (
+                                <div className="py-12 flex flex-col items-center justify-center gap-3 text-gray-500">
+                                    <div className="animate-spin w-8 h-8 border-2 border-orange-500 border-t-transparent rounded-full" />
+                                    <p className="text-sm font-medium">Carregando status do Ideris...</p>
+                                </div>
+                            ) : statusLoadError ? (
+                                <div className="py-10 text-center space-y-3">
+                                    <p className="text-sm text-red-600 font-medium">{statusLoadError}</p>
+                                    <button
+                                        type="button"
+                                        onClick={fetchAvailableStatuses}
+                                        className="px-4 py-2 text-sm font-semibold bg-orange-500 hover:bg-orange-600 text-white rounded-lg transition-colors"
+                                    >
+                                        Tentar novamente
+                                    </button>
+                                </div>
+                            ) : filteredStatuses.length === 0 ? (
+                                <div className="py-10 text-center text-sm text-gray-500">
+                                    Nenhum status encontrado.
+                                </div>
+                            ) : (
+                                <div className="space-y-1.5">
+                                    {filteredStatuses.map((status) => {
+                                        const isChecked = selectedStatusIds.includes(String(status.id));
+                                        return (
+                                            <label
+                                                key={status.id}
+                                                className={`flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border cursor-pointer transition-all ${
+                                                    isChecked
+                                                        ? 'bg-orange-50 border-orange-300 shadow-sm'
+                                                        : 'bg-white border-gray-200 hover:bg-gray-50 hover:border-gray-300'
+                                                }`}
+                                            >
+                                                <div className="flex items-center gap-3 min-w-0">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={isChecked}
+                                                        onChange={() => handleToggleStatus(status.id)}
+                                                        className="w-4 h-4 rounded border-gray-300 text-orange-500 focus:ring-orange-500 cursor-pointer accent-orange-500"
+                                                    />
+                                                    <span className={`text-sm truncate ${isChecked ? 'font-semibold text-orange-900' : 'font-medium text-gray-700'}`}>
+                                                        {status.name}
+                                                    </span>
+                                                </div>
+                                                <span className="text-xs font-mono text-gray-400 shrink-0">
+                                                    #{status.id}
+                                                </span>
+                                            </label>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Footer */}
+                        <div className="px-6 py-4 bg-gray-50 border-t border-gray-100 flex items-center justify-end gap-3">
+                            <button
+                                type="button"
+                                onClick={() => setIsStatusModalOpen(false)}
+                                className="px-4 py-2.5 text-sm font-semibold text-gray-600 hover:text-gray-800 hover:bg-gray-200 rounded-xl transition-colors"
+                            >
+                                Cancelar
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => handleLoadSales(selectedStatusIds)}
+                                disabled={loadingStatuses || selectedStatusIds.length === 0}
+                                className="px-5 py-2.5 text-sm font-bold text-white bg-orange-500 hover:bg-orange-600 rounded-xl shadow-sm hover:shadow transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                <Download className="w-4 h-4" />
+                                Carregar vendas
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }
